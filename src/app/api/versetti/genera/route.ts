@@ -81,6 +81,23 @@ function getSinhalaVerse(riferimento: string): string | null {
   } catch { return null }
 }
 
+// Riferimento singalese ("Libro cap:ver") costruito dall'XML ufficiale.
+// Il nome del libro NON deve mai arrivare da Gemini: sbaglia alfabeto (hindi/tamil).
+function getSinhalaReference(riferimento: string): string | null {
+  try {
+    if (!xmlCache) {
+      xmlCache = readFileSync(join(process.cwd(), 'public', 'SinhalaOVBible.xml')).toString('utf-8')
+    }
+    const clean = riferimento.trim().replace(/[abc]$/i, '')
+    const match = clean.match(/^(.+?)\s+(\d+):(\d+)/)
+    if (!match) return null
+    const bookNum = BOOK_MAP[match[1].trim()]
+    if (!bookNum) return null
+    const nameMatch = xmlCache.match(new RegExp(`<book number="${bookNum}"[^>]*?name="([^"]+)"`))
+    return nameMatch ? `${nameMatch[1]} ${match[2]}:${match[3]}` : null
+  } catch { return null }
+}
+
 export async function POST() {
   try {
     // 1. Leggi blacklist da versetti_usati
@@ -95,9 +112,9 @@ export async function POST() {
       Sei un esperto biblico. Questi sono i versetti già usati: ${blacklist}. 
       Proponimi 21 nuovi versetti di promesse, benedizioni e incoraggiamento NON presenti in questa lista. 
       IMPORTANTE: per versetti lunghi puoi usare solo una parte significativa (es. Isaia 41:10a oppure Giovanni 3:16b) fino alla virgola o al punto più significativo — indica sempre la parte con la lettera a o b dopo il numero. 
-      Versione italiana Nuova Riveduta. Versione Sinhala Old Version 1938 (Ceylon Bible Society).
+      Versione italiana Nuova Riveduta. Scrivi tutto in italiano: non produrre testo in altre lingue o alfabeti (il singalese viene aggiunto dal sistema).
       Rispondi SOLO con JSON valido senza testo extra nel formato: 
-      [{"riferimento_ita":"...","testo_ita":"...","riferimento_sin":"...","testo_sin":"...","tema":"..."}]
+      [{"riferimento_ita":"...","testo_ita":"...","tema":"..."}]
     `
 
     const response = await fetch(
@@ -106,7 +123,8 @@ export async function POST() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }]
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { responseMimeType: 'application/json' }
         })
       }
     )
@@ -119,31 +137,40 @@ export async function POST() {
     type VersettoGemini = {
       riferimento_ita: string
       testo_ita: string
-      riferimento_sin: string
-      testo_sin: string
       tema: string
     }
 
-    // 3. Sostituisci testo_sin con quello ufficiale dal XML
+    // 3. Riferimento e testo singalese SOLO dall'XML ufficiale (OV 1938).
+    //    Se un versetto non si trova nell'XML viene scartato, mai riempito con testo di Gemini.
     const oggi = new Date().toISOString().split('T')[0]
-    const rowsWithOfficialSin = versetti.map((v: VersettoGemini, i: number) => {
-      const sinFromXml = getSinhalaVerse(v.riferimento_ita)
-      return {
+    const rowsWithOfficialSin = []
+    let scartati = 0
+    for (const v of versetti as VersettoGemini[]) {
+      const sinTesto = getSinhalaVerse(v.riferimento_ita)
+      const sinRif = getSinhalaReference(v.riferimento_ita)
+      if (!sinTesto || !sinRif) {
+        console.warn('Versetto scartato (non trovato nell\'XML):', v.riferimento_ita)
+        scartati++
+        continue
+      }
+      rowsWithOfficialSin.push({
         data: oggi,
-        numero: i + 1,
+        numero: rowsWithOfficialSin.length + 1,
         riferimento_ita: v.riferimento_ita,
         testo_ita: v.testo_ita,
-        riferimento_sin: v.riferimento_sin,
-        testo_sin: sinFromXml || v.testo_sin,
+        riferimento_sin: sinRif,
+        testo_sin: sinTesto,
         tema: v.tema,
         stato: 'pending',
-      }
-    })
+      })
+    }
+
+    if (rowsWithOfficialSin.length === 0) throw new Error('Nessun versetto valido generato')
 
     const { error } = await supabase.from('versetti').insert(rowsWithOfficialSin)
     if (error) throw error
 
-    return NextResponse.json({ success: true, count: rowsWithOfficialSin.length })
+    return NextResponse.json({ success: true, count: rowsWithOfficialSin.length, scartati })
   } catch (err) {
     console.error(err)
     return NextResponse.json({ error: 'Errore generazione' }, { status: 500 })
